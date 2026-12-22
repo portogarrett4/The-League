@@ -26,7 +26,7 @@ def get_secret(name: str, default: str = "") -> str:
 def default_state() -> dict:
     return {
         "settings": {
-            "season_name": "NFL 2026 Family Pool",
+            "season_name": "The League",
             "invite_code": "PORTO26",
             "sport": "NFL",
             "starting_points": 100.0,
@@ -42,14 +42,7 @@ def default_state() -> dict:
             "free_play_amount": 100.0,
             "bookmaker": "draftkings",
         },
-        "players": {
-            "Garrett": {"division": "Division 1", "points": 100.0, "free_play_used": False, "eliminated": False},
-            "Gene": {"division": "Division 1", "points": 100.0, "free_play_used": False, "eliminated": False},
-            "Eric": {"division": "Division 2", "points": 100.0, "free_play_used": False, "eliminated": False},
-            "Shawn": {"division": "Division 2", "points": 100.0, "free_play_used": False, "eliminated": False},
-            "Gino": {"division": "Division 3", "points": 100.0, "free_play_used": False, "eliminated": False},
-            "Ray": {"division": "Division 3", "points": 100.0, "free_play_used": False, "eliminated": False},
-        },
+        "players": {},
         "games": [],
         "bets": [],
     }
@@ -210,6 +203,8 @@ def grade_all_bets(state: dict) -> None:
         g = games_by_id.get(b["game_id"])
         if not g or g["status"] != "FINAL":
             continue
+        if b["player"] not in players:
+            continue
 
         player = players[b["player"]]
         if b["bet_mode"] == "Parlay":
@@ -253,7 +248,7 @@ def bets_to_csv(bets: list[dict]) -> str:
     return buf.getvalue()
 
 
-st.set_page_config(page_title="Family Sports Points Pool", layout="wide")
+st.set_page_config(page_title="The League", layout="wide")
 state = init_and_load_state()
 cfg = state["settings"]
 
@@ -268,7 +263,7 @@ if not st.session_state.joined:
     st.subheader("Enter League Invite Code to Join")
     with st.form("join_form"):
         code_in = st.text_input("Invite Code", placeholder="Enter invite code from your group chat")
-        new_player = st.text_input("New Player? Type your name to join a division (leave blank if already listed)")
+        new_player = st.text_input("Your Name (required first time; leave blank if already added)")
         div_pick = st.selectbox("Division (for new players)", ["Division 1", "Division 2", "Division 3"])
         submitted = st.form_submit_button("Enter League", type="primary")
         if submitted:
@@ -296,7 +291,7 @@ tab_pick, tab_standings, tab_commish = st.tabs([
 with tab_pick:
     active_players = [p for p, info in state["players"].items() if not info.get("eliminated")]
     if not active_players:
-        st.warning("No active players left.")
+        st.info("No players added yet. Add players in League Leader (Admin) or join with your name on the login screen.")
     else:
         c1, c2, c3 = st.columns([2, 1, 1])
         selected_player = c1.selectbox("Select Your Name", active_players)
@@ -507,7 +502,53 @@ with tab_commish:
             st.success("Rules saved to cloud database!")
 
         st.divider()
-        st.subheader("2. Pull Live Odds (Day Before Games)")
+        st.subheader("2. Manage Players & Divisions")
+        ap1, ap2, ap3 = st.columns([2, 1, 1])
+        add_name = ap1.text_input("Add Custom Player Name", key="admin_add_name")
+        add_div = ap2.selectbox("Assign Division", ["Division 1", "Division 2", "Division 3"], key="admin_add_div")
+        if ap3.button("Add Player", key="admin_add_btn"):
+            clean_name = add_name.strip()
+            if not clean_name:
+                st.error("Enter a player name.")
+            elif clean_name in state["players"]:
+                st.error("That name already exists.")
+            else:
+                state["players"][clean_name] = {
+                    "division": add_div,
+                    "points": float(cfg["starting_points"]),
+                    "free_play_used": False,
+                    "eliminated": False,
+                }
+                save_state(state)
+                st.success(f"Added {clean_name} to {add_div}!")
+                st.rerun()
+
+        if state["players"]:
+            ep1, ep2, ep3, ep4, ep5 = st.columns([2, 1.5, 1.5, 1, 1])
+            edit_who = ep1.selectbox("Select Player to Edit/Remove", list(state["players"].keys()), key="admin_edit_who")
+            cur_p = state["players"][edit_who]
+            div_opts = ["Division 1", "Division 2", "Division 3"]
+            new_div = ep2.selectbox(
+                "Division",
+                div_opts,
+                index=div_opts.index(cur_p["division"]) if cur_p["division"] in div_opts else 0,
+                key=f"ediv_{edit_who}",
+            )
+            new_pts = ep3.number_input("Points", value=float(cur_p["points"]), step=5.0, key=f"epts_{edit_who}")
+            if ep4.button("Update", key=f"upd_{edit_who}"):
+                cur_p["division"] = new_div
+                cur_p["points"] = float(new_pts)
+                save_state(state)
+                st.success(f"Updated {edit_who}!")
+                st.rerun()
+            if ep5.button("Delete", key=f"del_{edit_who}"):
+                del state["players"][edit_who]
+                save_state(state)
+                st.warning(f"Removed {edit_who}.")
+                st.rerun()
+
+        st.divider()
+        st.subheader("3. Pull Live Odds (Day Before Games)")
         o1, o2, o3 = st.columns([2, 1, 1])
         api_override = o1.text_input("Odds API Key (blank = uses Streamlit Secret)", value="", type="password")
         cfg["bookmaker"] = o2.selectbox("Sportsbook", ["draftkings", "fanduel", "betmgm", "caesars", "bovada"])
@@ -529,7 +570,7 @@ with tab_commish:
                 st.info(f"{msg} ({added} new games added).")
 
         st.divider()
-        st.subheader("3. Grade Final Scores, Enforce Penalties & Playoff Reset")
+        st.subheader("4. Grade Final Scores, Enforce Penalties & Playoff Reset")
         for g in state["games"]:
             with st.container(border=True):
                 g1, g2, g3, g4 = st.columns([3, 1, 1, 1])
