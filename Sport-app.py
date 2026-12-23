@@ -1,862 +1,1062 @@
-import streamlit as st
-import requests
-import pandas as pd
+import json
 from datetime import datetime, timezone
-from supabase import create_client
+from typing import Any, Dict, List, Optional
 
-st.set_page_config(page_title="The Big Leagues", page_icon="🏆", layout="wide")
+import pandas as pd
+import requests
+import streamlit as st
+from supabase import Client, create_client
+
+# ==============================================================================
+# PAGE CONFIG & STYLING
+# ==============================================================================
+st.set_page_config(
+    page_title="The Big Leagues",
+    page_icon="🏆",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+st.markdown(
+    """
+    <style>
+    .stApp { background-color: #0e1117; color: #fafafa; }
+    .game-card {
+        background: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 12px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+    }
+    .badge-open { background: #1f6feb; color: #fff; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+    .badge-locked { background: #d29922; color: #000; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+    .badge-final { background: #238636; color: #fff; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 SPORT_KEYS = {
     "NFL": "americanfootball_nfl",
-    "College Football Playoffs": "americanfootball_ncaaf",
-    "March Madness": "basketball_ncaab",
-    "NBA Playoffs": "basketball_nba",
-    "MLB Playoffs": "baseball_mlb",
+    "NCAAF": "americanfootball_ncaaf",
+    "NBA": "basketball_nba",
+    "NCAAB": "basketball_ncaab",
+    "MLB": "baseball_mlb",
+    "NHL": "icehockey_nhl",
 }
 
-DEFAULT_ADMIN_PIN = "2468"
+TOURNAMENT_ONLY_MODES = {"NBA Playoffs", "MLB Playoffs", "March Madness"}
 
 
+# ==============================================================================
+# SUPABASE STORAGE
+# ==============================================================================
 @st.cache_resource
-def get_supabase():
-    url = st.secrets["SUPABASE_URL"]
-    key = st.secrets["SUPABASE_KEY"]
-    return create_client(url, key)
+def get_supabase() -> Client:
+    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
 
 
-def default_league_state(invite_code: str, sport: str = "NFL") -> dict:
-    return {
-        "rules": {
-            "invite_code": invite_code.upper(),
-            "sport": sport,
-            "starting_points": 200.0,
-            "win_payout": 1.91,
-            "min_bet": 5.0,
-            "max_bet": 50.0,
-            "req_mode": "NFL Regular Season (2 Picks Required)",
-            "missed_penalty": 10.0,
-            "num_divisions": 3,
-            "playoff_top_n": 3,
-            "playoff_reset_pts": 300.0,
-            "admin_pin": DEFAULT_ADMIN_PIN,
-            "show_championship_picks": False,
-        },
-        "players": {},
-        "games": {},
-        "bets": [],
-        "slate_requirements": {},
-        "penalized_slates": [],
-        "version": 1,
-    }
-
-
-def load_league(invite_code: str):
+def load_league(code: str) -> Optional[Dict[str, Any]]:
     sb = get_supabase()
-    code = invite_code.strip().upper()
-    res = sb.table("pool_store").select("data").eq("invite_code", code).execute()
+    res = (
+        sb.table("pool_store")
+        .select("data")
+        .eq("invite_code", code.upper())
+        .execute()
+    )
     if res.data:
-        data = res.data[0]["data"]
-        data.setdefault("slate_requirements", {})
-        data.setdefault("penalized_slates", [])
-        data.setdefault("version", 1)
-        return data
+        raw = res.data[0].get("data")
+        return json.loads(raw) if isinstance(raw, str) else raw
     return None
 
 
-def save_league_safe(invite_code: str, mutator_fn):
-    """Reloads latest DB state right before writing so concurrent bets never overwrite each other."""
+def save_league(code: str, data: Dict[str, Any]) -> None:
     sb = get_supabase()
-    code = invite_code.strip().upper()
-    latest = load_league(code)
-    if latest is None:
-        return False, "League not found."
-    ok, msg = mutator_fn(latest)
-    if not ok:
-        return False, msg
-    latest["version"] = int(latest.get("version", 1)) + 1
     sb.table("pool_store").upsert(
         {
-            "invite_code": code,
-            "data": latest,
+            "invite_code": code.upper(),
+            "data": data,
             "updated_at": datetime.now(timezone.utc).isoformat(),
-        },
-        on_conflict="invite_code",
-    ).execute()
-    return True, msg
-
-
-def save_league_direct(invite_code: str, state: dict):
-    sb = get_supabase()
-    code = invite_code.strip().upper()
-    state["version"] = int(state.get("version", 1)) + 1
-    sb.table("pool_store").upsert(
-        {
-            "invite_code": code,
-            "data": state,
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-        },
-        on_conflict="invite_code",
+        }
     ).execute()
 
 
-def ensure_default_nfl():
-    if load_league("NFL2026") is None:
-        save_league_direct("NFL2026", default_league_state("NFL2026", "NFL"))
+def default_league_template(code: str) -> Dict[str, Any]:
+    return {
+        "invite_code": code.upper(),
+        "league_name": "The Big Leagues",
+        "settings": {
+            "sport": "NFL",
+            "mode": "Football (Regular Season -> Merged Playoffs)",
+            "starting_points": 200.0,
+            "min_bet": 5.0,
+            "max_bet": 9999.0,
+            "win_multiplier": 1.91,
+            "missed_game_penalty": 10.0,
+            "use_divisions": True,
+            "num_divisions": 3,
+            "qualification_mode": "Top N per Division",
+            "playoff_qualifiers_count": 3,
+            "reset_playoff_points": True,
+            "playoff_reset_points": 300.0,
+            "phase": "Regular Season",
+        },
+        "players": {
+            "Garrett Porto": {
+                "pin": "1111",
+                "division": "Division 1",
+                "points": 200.0,
+                "eliminated": False,
+            }
+        },
+        "games": {},
+        "bets": [],
+        "penalties_applied": [],
+    }
 
 
-def is_game_locked(game: dict) -> bool:
-    if not game:
-        return True
-    if game.get("final", False):
+def is_tournament_mode(settings: Dict[str, Any]) -> bool:
+    return settings.get("mode") in TOURNAMENT_ONLY_MODES
+
+
+# ==============================================================================
+# TIME, ODDS, CONFLICT CHECKS, GRADING & STANDINGS
+# ==============================================================================
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_iso(ts: str) -> datetime:
+    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def game_has_started(game: Dict[str, Any]) -> bool:
+    if not game or game.get("status") in ("Locked", "Final"):
         return True
     commence = game.get("commence_time")
     if not commence:
         return False
     try:
-        dt = datetime.fromisoformat(commence.replace("Z", "+00:00"))
-        return datetime.now(timezone.utc) >= dt
+        return now_utc() >= parse_iso(commence)
     except Exception:
         return False
 
 
-def is_bet_cancelable(bet: dict, games: dict) -> bool:
-    if bet.get("status") != "Pending":
-        return False
-    if bet.get("is_parlay"):
-        legs = bet.get("legs", [])
-        return bool(legs) and not any(is_game_locked(games.get(lg.get("game_id", ""), {})) for lg in legs)
-    return not is_game_locked(games.get(bet.get("game_id", ""), {}))
+def format_kickoff(ts: str) -> str:
+    try:
+        return parse_iso(ts).astimezone().strftime("%a %b %d, %I:%M %p")
+    except Exception:
+        return ts
 
 
-def market_of_selection(selection: str, game: dict) -> str:
-    if selection.startswith("Over ") or selection.startswith("Under "):
-        return "total"
-    if selection.startswith(f"{game['away']} ") or selection.startswith(f"{game['home']} "):
-        return "spread"
-    return "other"
+def classify_pick_side(game: Dict[str, Any], pick: str) -> str:
+    """Returns 'AWAY', 'HOME', 'OVER', or 'UNDER' to block opposite-side hedging."""
+    away_team = game.get("away_team", "")
+    home_team = game.get("home_team", "")
+    if pick.startswith(f"{away_team} ("):
+        return "AWAY"
+    if pick.startswith(f"{home_team} ("):
+        return "HOME"
+    if pick.startswith("OVER "):
+        return "OVER"
+    if pick.startswith("UNDER "):
+        return "UNDER"
+    return "UNKNOWN"
 
 
-def check_straight_conflict(bets: list, player: str, gid: str, selection: str, game: dict):
-    new_market = market_of_selection(selection, game)
-    for b in bets:
-        if b.get("player") != player or b.get("game_id") != gid or b.get("is_parlay"):
+def has_opposite_bet(
+    league: Dict[str, Any], player: str, game_id: str, new_pick: str
+) -> Optional[str]:
+    """Blocks betting the opposite side of the same market on a game (allows Spread + Total)."""
+    game = league["games"].get(game_id, {})
+    new_side = classify_pick_side(game, new_pick)
+    opposite_map = {"AWAY": "HOME", "HOME": "AWAY", "OVER": "UNDER", "UNDER": "OVER"}
+    forbidden_side = opposite_map.get(new_side)
+
+    for b in league.get("bets", []):
+        if b["player"] != player or b.get("status") in ("PENALTY", "CANCELLED"):
             continue
-        existing = b.get("selection", "")
-        if existing == selection:
-            return "You already placed this exact bet on this game."
-        existing_market = market_of_selection(existing, game)
-        if new_market == "total" and existing_market == "total":
-            return "You cannot bet both Over and Under on the same game."
-        if new_market == "spread" and existing_market == "spread":
-            return "You cannot bet both teams' spreads on the same game."
+        # Check single bets
+        if b.get("type", "single") == "single" and b.get("game_id") == game_id:
+            existing_side = classify_pick_side(game, b["pick"])
+            if existing_side == forbidden_side:
+                return f"You already have {b['pick']} on this game. Cancel that pick before kickoff if you want to switch sides."
+        # Check parlay legs
+        if b.get("type") == "parlay":
+            for leg in b.get("legs", []):
+                if leg.get("game_id") == game_id:
+                    existing_side = classify_pick_side(game, leg["pick"])
+                    if existing_side == forbidden_side:
+                        return f"Your parlay already has {leg['pick']} on this game. Cancel that parlay before kickoff to switch sides."
     return None
 
 
-def reverse_bet_payout(b: dict, players: dict):
-    if b.get("status") == "Pending":
-        return
-    p_obj = players.get(b["player"])
-    if p_obj:
-        p_obj["points"] = round(float(p_obj["points"]) - float(b.get("payout", 0.0)), 2)
-        if b["status"] == "Won":
-            p_obj["wins"] = max(0, p_obj.get("wins", 0) - 1)
-        elif b["status"] == "Lost":
-            p_obj["losses"] = max(0, p_obj.get("losses", 0) - 1)
-        elif b["status"] == "Push":
-            p_obj["pushes"] = max(0, p_obj.get("pushes", 0) - 1)
-    b["status"] = "Pending"
-    b["payout"] = 0.0
+def fetch_odds_games(sport_label: str) -> List[Dict[str, Any]]:
+    api_key = st.secrets.get("ODDS_API_KEY", "")
+    if not api_key:
+        raise RuntimeError("Missing ODDS_API_KEY in Streamlit Secrets.")
+    sport_key = SPORT_KEYS.get(sport_label, "americanfootball_nfl")
+    resp = requests.get(
+        f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds",
+        params={
+            "apiKey": api_key,
+            "regions": "us",
+            "markets": "spreads,totals",
+            "oddsFormat": "american",
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+    raw_events = resp.json()
+
+    games = []
+    for ev in raw_events:
+        home = ev.get("home_team", "Home")
+        away = ev.get("away_team", "Away")
+        home_spread = 0.0
+        away_spread = 0.0
+        total_line = 45.5
+        books = ev.get("bookmakers", [])
+        if books:
+            for m in books[0].get("markets", []):
+                if m.get("key") == "spreads":
+                    for o in m.get("outcomes", []):
+                        if o.get("name") == home:
+                            home_spread = float(o.get("point", 0.0))
+                        elif o.get("name") == away:
+                            away_spread = float(o.get("point", 0.0))
+                elif m.get("key") == "totals" and m.get("outcomes"):
+                    total_line = float(m["outcomes"][0].get("point", 45.5))
+        games.append(
+            {
+                "id": ev.get("id"),
+                "away_team": away,
+                "home_team": home,
+                "commence_time": ev.get("commence_time", now_utc().isoformat()),
+                "away_spread": away_spread,
+                "home_spread": home_spread,
+                "total_line": total_line,
+                "status": "Open",
+                "away_score": None,
+                "home_score": None,
+            }
+        )
+    return games
 
 
-def grade_parlay_if_ready(b: dict, games: dict, players: dict, win_mult: float):
-    legs = b.get("legs", [])
-    if not legs:
-        return
-    if not all(games.get(lg["game_id"], {}).get("final") for lg in legs):
-        return
-    if b.get("status") != "Pending":
-        reverse_bet_payout(b, players)
-    leg_results = []
-    for lg in legs:
-        lg_g = games[lg["game_id"]]
-        la, lh = lg_g["away_score"], lg_g["home_score"]
-        sel = lg["selection"]
-        if sel.startswith(lg_g["away"]):
-            diff = (la + lg_g["away_spread"]) - lh
-            leg_results.append(True if diff > 0 else (None if diff == 0 else False))
-        elif sel.startswith(lg_g["home"]):
-            diff = (lh + lg_g["home_spread"]) - la
-            leg_results.append(True if diff > 0 else (None if diff == 0 else False))
-        elif sel.startswith("Over"):
-            tot_sc = la + lh
-            leg_results.append(True if tot_sc > lg_g["total"] else (None if tot_sc == lg_g["total"] else False))
-        elif sel.startswith("Under"):
-            tot_sc = la + lh
-            leg_results.append(True if tot_sc < lg_g["total"] else (None if tot_sc == lg_g["total"] else False))
-    p_obj = players.get(b["player"])
-    w = float(b["wager"])
-    if any(r is False for r in leg_results):
-        b["status"], b["payout"] = "Lost", 0.0
-        if p_obj:
-            p_obj["losses"] = p_obj.get("losses", 0) + 1
-    elif all(r is None for r in leg_results):
-        b["status"], b["payout"] = "Push", w
-        if p_obj:
-            p_obj["points"] = round(float(p_obj["points"]) + w, 2)
-            p_obj["pushes"] = p_obj.get("pushes", 0) + 1
-    else:
-        active_legs = sum(1 for r in leg_results if r is True)
-        pay = round(w * (win_mult ** active_legs), 2)
-        b["status"], b["payout"] = "Won", pay
-        if p_obj:
-            p_obj["points"] = round(float(p_obj["points"]) + pay, 2)
-            p_obj["wins"] = p_obj.get("wins", 0) + 1
+def evaluate_pick(game: Dict[str, Any], pick: str) -> str:
+    away_score = float(game["away_score"])
+    home_score = float(game["home_score"])
+    away_team = game["away_team"]
+    home_team = game["home_team"]
+    away_spread = float(game.get("away_spread", 0.0))
+    home_spread = float(game.get("home_spread", 0.0))
+    total_line = float(game.get("total_line", 0.0))
+
+    if pick == f"{away_team} ({away_spread:+g})":
+        diff = (away_score + away_spread) - home_score
+        return "WIN" if diff > 0 else ("LOSS" if diff < 0 else "PUSH")
+    if pick == f"{home_team} ({home_spread:+g})":
+        diff = (home_score + home_spread) - away_score
+        return "WIN" if diff > 0 else ("LOSS" if diff < 0 else "PUSH")
+    total_pts = away_score + home_score
+    if pick == f"OVER {total_line:g}":
+        return "WIN" if total_pts > total_line else ("LOSS" if total_pts < total_line else "PUSH")
+    if pick == f"UNDER {total_line:g}":
+        return "WIN" if total_pts < total_line else ("LOSS" if total_pts > total_line else "PUSH")
+    return "PUSH"
 
 
-ensure_default_nfl()
+def grade_game(league: Dict[str, Any], game_id: str) -> Dict[str, Any]:
+    game = league["games"][game_id]
+    settings = league["settings"]
+    mult = float(settings.get("win_multiplier", 1.91))
+    penalty = float(settings.get("missed_game_penalty", 10.0))
+    players = league["players"]
 
-if "active_code" not in st.session_state:
-    st.session_state["active_code"] = ""
-if "logged_player" not in st.session_state:
-    st.session_state["logged_player"] = ""
-if "admin_unlocked" not in st.session_state:
-    st.session_state["admin_unlocked"] = False
+    # Track which players covered this game (either single bet or parlay leg)
+    players_who_bet = set()
 
-# --- LOGIN / JOIN GATE ---
-if not st.session_state["active_code"]:
-    st.title("🏆 The Big Leagues")
-    st.caption("Enter your League Invite Code to join or sign in.")
+    for bet in league["bets"]:
+        if bet.get("status") in ("PENALTY", "CANCELLED"):
+            continue
 
-    col1, col2 = st.columns(2)
-    with col1:
-        st.subheader("Join or Enter a League")
-        code_in = st.text_input("League Invite Code (e.g., NFL2026)").strip().upper()
-        name_in = st.text_input("Your Name (required for new & returning players)").strip()
-        pin_in = st.text_input("Your 4-Digit Personal PIN", max_chars=4, type="password").strip()
-        div_in = st.selectbox("Division (for new players)", ["Division 1", "Division 2", "Division 3"])
-
-        if st.button("Enter League", type="primary"):
-            if not code_in or not name_in or len(pin_in) != 4 or not pin_in.isdigit():
-                st.error("Enter a League Code, your Name, and a 4-digit numeric PIN.")
-            else:
-                def join_mutator(state):
-                    p_map = state["players"]
-                    if name_in in p_map:
-                        stored = str(p_map[name_in].get("pin", ""))
-                        if stored and stored != pin_in:
-                            return False, "Incorrect 4-digit PIN for this player."
-                        if not stored:
-                            p_map[name_in]["pin"] = pin_in
-                        return True, "Signed in."
-                    max_divs = state["rules"].get("num_divisions", 3)
-                    chosen_div = div_in if int(div_in.split()[-1]) <= max_divs else "Division 1"
-                    p_map[name_in] = {
-                        "division": chosen_div,
-                        "points": float(state["rules"]["starting_points"]),
-                        "wins": 0,
-                        "losses": 0,
-                        "pushes": 0,
-                        "pin": pin_in,
-                    }
-                    return True, "Joined league."
-
-                ok, msg = save_league_safe(code_in, join_mutator)
-                if not ok:
-                    if msg == "League not found.":
-                        st.error(f"League '{code_in}' does not exist yet. Create it on the right using your Admin PIN.")
+        # 1. Single bets on this game
+        if bet.get("type", "single") == "single" and bet.get("game_id") == game_id:
+            players_who_bet.add(bet["player"])
+            if bet.get("status") == "Pending":
+                outcome = evaluate_pick(game, bet["pick"])
+                bet["status"] = outcome
+                wager = float(bet["wager"])
+                pname = bet["player"]
+                if pname in players:
+                    if outcome == "WIN":
+                        payout = round(wager * mult, 2)
+                        bet["payout"] = payout
+                        players[pname]["points"] = round(players[pname]["points"] + payout, 2)
+                    elif outcome == "PUSH":
+                        bet["payout"] = wager
+                        players[pname]["points"] = round(players[pname]["points"] + wager, 2)
                     else:
-                        st.error(msg)
-                else:
-                    st.session_state["active_code"] = code_in
-                    st.session_state["logged_player"] = name_in
-                    st.rerun()
+                        bet["payout"] = 0.0
 
-    with col2:
-        st.subheader("Admin: Create a New League Room")
-        new_code = st.text_input("New League Invite Code (e.g., BOWLS26, NBA2026)").strip().upper()
-        new_sport = st.selectbox("Select Sport", list(SPORT_KEYS.keys()))
-        creator_pin = st.text_input("Admin PIN", type="password").strip()
+        # 2. Parlays containing a leg on this game
+        elif bet.get("type") == "parlay":
+            for leg in bet.get("legs", []):
+                if leg.get("game_id") == game_id:
+                    players_who_bet.add(bet["player"])
+                    if leg.get("status") == "Pending":
+                        leg["status"] = evaluate_pick(game, leg["pick"])
 
-        if st.button("Create League Room"):
-            if not new_code:
-                st.error("Enter a new invite code.")
-            elif creator_pin != DEFAULT_ADMIN_PIN:
-                st.error("Invalid Admin PIN.")
-            elif load_league(new_code) is not None:
-                st.warning(f"League '{new_code}' already exists—sign in on the left.")
-            else:
-                save_league_direct(new_code, default_league_state(new_code, new_sport))
-                st.success(f"Created league '{new_code}' ({new_sport})! Sign in on the left with your name and 4-digit PIN.")
-    st.stop()
+            # Settle the parlay if still Pending
+            if bet.get("status") == "Pending":
+                leg_statuses = [l.get("status") for l in bet.get("legs", [])]
+                pname = bet["player"]
+                wager = float(bet["wager"])
+                if "LOSS" in leg_statuses:
+                    bet["status"] = "LOSS"
+                    bet["payout"] = 0.0
+                elif "Pending" not in leg_statuses:
+                    # All legs graded and no losses
+                    win_legs = sum(1 for st_val in leg_statuses if st_val == "WIN")
+                    if win_legs == 0:
+                        # All legs pushed
+                        bet["status"] = "PUSH"
+                        bet["payout"] = wager
+                        if pname in players:
+                            players[pname]["points"] = round(players[pname]["points"] + wager, 2)
+                    else:
+                        bet["status"] = "WIN"
+                        payout = round(wager * (mult ** win_legs), 2)
+                        bet["payout"] = payout
+                        if pname in players:
+                            players[pname]["points"] = round(players[pname]["points"] + payout, 2)
 
-# --- ACTIVE LEAGUE SESSION ---
-code = st.session_state["active_code"]
-league = load_league(code)
+    # Apply missed-game penalty once per graded game for active players with 0 bets on it
+    pen_key = f"pen_{game_id}"
+    if pen_key not in league.setdefault("penalties_applied", []) and penalty > 0:
+        for pname, pdata in players.items():
+            if pdata.get("eliminated"):
+                continue
+            if pname not in players_who_bet:
+                pdata["points"] = round(pdata["points"] - penalty, 2)
+                league["bets"].append(
+                    {
+                        "id": f"{pen_key}_{pname}",
+                        "type": "penalty",
+                        "player": pname,
+                        "game_id": game_id,
+                        "matchup": f"{game['away_team']} @ {game['home_team']}",
+                        "pick": "MISSED GAME PENALTY",
+                        "wager": penalty,
+                        "payout": -penalty,
+                        "status": "PENALTY",
+                        "timestamp": now_utc().isoformat(),
+                    }
+                )
+        league["penalties_applied"].append(pen_key)
+
+    game["status"] = "Final"
+    return league
+
+
+def get_standings_df(league: Dict[str, Any]) -> pd.DataFrame:
+    rows = []
+    bets = league.get("bets", [])
+    for pname, pdata in league.get("players", {}).items():
+        pbets = [b for b in bets if b["player"] == pname and b.get("status") != "CANCELLED"]
+        w = sum(1 for b in pbets if b.get("status") == "WIN")
+        l = sum(1 for b in pbets if b.get("status") == "LOSS")
+        p = sum(1 for b in pbets if b.get("status") == "PUSH")
+        missed = sum(1 for b in pbets if b.get("status") == "PENALTY")
+        pending = sum(float(b["wager"]) for b in pbets if b.get("status") == "Pending")
+        pts = float(pdata.get("points", 0.0))
+        rows.append(
+            {
+                "Player": pname,
+                "Division": pdata.get("division", "Division 1"),
+                "Points": round(pts, 2),
+                "In Play": round(pending, 2),
+                "Total Equity": round(pts + pending, 2),
+                "Record": f"{w}-{l}-{p}",
+                "Missed": missed,
+                "Status": "Eliminated" if pdata.get("eliminated") else "Active",
+            }
+        )
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df = df.sort_values(by=["Total Equity", "Points"], ascending=False).reset_index(drop=True)
+        df.index = df.index + 1
+    return df
+
+
+def merge_into_playoff_pool(league: Dict[str, Any]) -> Dict[str, Any]:
+    """Qualifies Top N overall or Top N per division, merges into one group, and resets points."""
+    settings = league["settings"]
+    df = get_standings_df(league)
+    if df.empty:
+        return league
+
+    n_qual = int(settings.get("playoff_qualifiers_count", 3))
+    qualifiers = set()
+
+    if settings.get("use_divisions", True) and settings.get("qualification_mode") == "Top N per Division":
+        for _, grp in df.groupby("Division"):
+            qualifiers.update(grp.head(n_qual)["Player"].tolist())
+    else:
+        qualifiers.update(df.head(n_qual)["Player"].tolist())
+
+    do_reset = bool(settings.get("reset_playoff_points", True))
+    reset_amt = float(settings.get("playoff_reset_points", 300.0))
+
+    for pname, pdata in league["players"].items():
+        if pname in qualifiers:
+            pdata["eliminated"] = False
+            pdata["division"] = "Playoff Pool"
+            if do_reset:
+                pdata["points"] = reset_amt
+        else:
+            pdata["eliminated"] = True
+
+    settings["use_divisions"] = False
+    settings["phase"] = "Playoffs (Merged Pool)"
+    return league
+
+
+# ==============================================================================
+# LOAD LEAGUE & AUTH
+# ==============================================================================
+if "league_code" not in st.session_state:
+    st.session_state.league_code = "NFL2026"
+if "current_user" not in st.session_state:
+    st.session_state.current_user = None
+if "is_admin" not in st.session_state:
+    st.session_state.is_admin = False
+if "parlay_slip" not in st.session_state:
+    st.session_state.parlay_slip = []
+
+league = load_league(st.session_state.league_code)
 if league is None:
-    st.session_state["active_code"] = ""
-    st.rerun()
+    league = default_league_template(st.session_state.league_code)
+    save_league(st.session_state.league_code, league)
 
-rules = league["rules"]
-players = league["players"]
-games = league["games"]
-bets = league["bets"]
-slate_reqs = league["slate_requirements"]
-penalized_slates = league["penalized_slates"]
-
-top_l, top_r = st.columns([4, 1])
+top_l, top_r = st.columns([3, 1])
 with top_l:
-    st.title(f"🏆 {code} — {rules['sport']}")
+    st.title(f"🏆 {league.get('league_name', 'The Big Leagues')}")
 with top_r:
-    if st.button("Switch League / Log Out"):
-        st.session_state["active_code"] = ""
-        st.session_state["logged_player"] = ""
-        st.session_state["admin_unlocked"] = False
+    code_val = st.text_input("League Code", value=st.session_state.league_code).strip().upper()
+    if code_val and code_val != st.session_state.league_code:
+        st.session_state.league_code = code_val
+        st.session_state.current_user = None
+        st.session_state.is_admin = False
+        st.session_state.parlay_slip = []
         st.rerun()
 
-tab_picks, tab_standings, tab_admin = st.tabs(
-    ["🎯 Place Picks", "🏆 Division Standings", "🔐 League Leader (Admin)"]
-)
-
-# ================= TAB 1: PLACE PICKS =================
-with tab_picks:
-    if not players:
-        st.info("No players in this league yet.")
-    else:
-        player_names = sorted(players.keys())
-        default_idx = player_names.index(st.session_state["logged_player"]) if st.session_state["logged_player"] in player_names else 0
-        c1, c2 = st.columns([2, 1])
-        with c1:
-            selected_player = st.selectbox("Player", player_names, index=default_idx)
-        with c2:
-            verify_pin = st.text_input("Confirm Your 4-Digit PIN", max_chars=4, type="password", key="pick_pin").strip()
-
-        pdata = players[selected_player]
-        stored_pin = str(pdata.get("pin", ""))
-
-        if stored_pin and verify_pin != stored_pin:
-            st.warning("Enter your 4-digit PIN above to view your active bets and unlock pick submission.")
+if st.session_state.current_user is None and not st.session_state.is_admin:
+    t_in, t_join, t_adm = st.tabs(["Player Login", "Join League", "Commissioner"])
+    with t_in:
+        names = sorted(list(league["players"].keys()))
+        who = st.selectbox("Player", names)
+        pin = st.text_input("4-Digit PIN", type="password", max_chars=4)
+        if st.button("Sign In", type="primary"):
+            if who and league["players"][who]["pin"] == pin:
+                st.session_state.current_user = who
+                st.rerun()
+            st.error("Wrong PIN.")
+    with t_join:
+        new_name = st.text_input("Your Name")
+        new_pin = st.text_input("Choose 4-Digit PIN", type="password", max_chars=4)
+        settings = league["settings"]
+        if is_tournament_mode(settings) or not settings.get("use_divisions", True):
+            div_choice = "Playoff Pool" if settings.get("phase", "").startswith("Playoffs") else "Open Pool"
         else:
-            st.metric("Available Points", f"{pdata['points']:.2f}")
-            open_games = {gid: g for gid, g in games.items() if not is_game_locked(g)}
-
-            if not open_games:
-                st.info("No unlocked games on the board right now (games lock automatically at kickoff).")
+            div_choice = st.selectbox(
+                "Division",
+                [f"Division {i}" for i in range(1, int(settings.get("num_divisions", 3)) + 1)],
+            )
+        if st.button("Join"):
+            clean = new_name.strip()
+            if not clean or len(new_pin) != 4 or not new_pin.isdigit():
+                st.error("Enter a name and 4-digit PIN.")
+            elif clean in league["players"]:
+                st.error("Name already exists.")
             else:
-                st.subheader("Straight Bets")
-                for gid, g in open_games.items():
-                    with st.expander(f"{g['away']} @ {g['home']} — Slate: {g.get('slate', 'Main')}"):
-                        pick_choice = st.radio(
-                            "Pick",
-                            [
-                                f"{g['away']} ({g['away_spread']:+g})",
-                                f"{g['home']} ({g['home_spread']:+g})",
-                                f"Over {g['total']}",
-                                f"Under {g['total']}",
-                            ],
-                            key=f"choice_{gid}",
+                league["players"][clean] = {
+                    "pin": new_pin,
+                    "division": div_choice,
+                    "points": float(settings.get("starting_points", 200.0)),
+                    "eliminated": False,
+                }
+                save_league(st.session_state.league_code, league)
+                st.session_state.current_user = clean
+                st.rerun()
+    with t_adm:
+        adm_pin = st.text_input("Commissioner PIN", type="password")
+        if st.button("Unlock"):
+            if adm_pin == str(st.secrets.get("COMMISSIONER_PIN", "2468")):
+                st.session_state.is_admin = True
+                st.rerun()
+            st.error("Wrong Commissioner PIN.")
+    st.stop()
+
+# Header bar
+s = league["settings"]
+h1, h2, h3 = st.columns([4, 1, 1])
+with h1:
+    user_label = st.session_state.current_user or "Commissioner"
+    st.caption(
+        f"User: **{user_label}** | Mode: **{s.get('mode')}** | Phase: **{s.get('phase', 'Regular Season')}**"
+    )
+with h2:
+    if not st.session_state.is_admin and st.button("Admin"):
+        st.session_state.show_admin_prompt = True
+with h3:
+    if st.button("Log Out"):
+        st.session_state.current_user = None
+        st.session_state.is_admin = False
+        st.session_state.parlay_slip = []
+        st.rerun()
+
+if not st.session_state.is_admin and st.session_state.get("show_admin_prompt"):
+    ap = st.text_input("Enter Commissioner PIN", type="password", key="hdr_adm_pin")
+    if st.button("Verify PIN"):
+        if ap == str(st.secrets.get("COMMISSIONER_PIN", "2468")):
+            st.session_state.is_admin = True
+            st.session_state.show_admin_prompt = False
+            st.rerun()
+        st.error("Invalid PIN.")
+
+tab_names = ["🎯 Bet Every Game", "📊 Standings", "👀 Public Picks"]
+if st.session_state.is_admin:
+    tab_names.append("⚙️ Admin")
+tabs = st.tabs(tab_names)
+
+# ==============================================================================
+# TAB 1: FLAT-OUT BET EVERY GAME (SINGLES + PARLAY + CANCEL BEFORE KICKOFF)
+# ==============================================================================
+with tabs[0]:
+    if st.session_state.current_user:
+        me = league["players"][st.session_state.current_user]
+        in_play = sum(
+            float(b["wager"])
+            for b in league["bets"]
+            if b["player"] == st.session_state.current_user and b.get("status") == "Pending"
+        )
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Points", f"{float(me['points']):,.2f}")
+        c2.metric("In Play", f"{in_play:,.2f}")
+        c3.metric("Group", me.get("division", "Open Pool"))
+        c4.metric("Missed Penalty", f"-{float(s.get('missed_game_penalty', 10.0)):,.2f}")
+        if me.get("eliminated"):
+            st.warning("Eliminated from playoff contention.")
+
+    games = sorted(league.get("games", {}).values(), key=lambda x: x.get("commence_time", ""))
+    min_bet = float(s.get("min_bet", 5.0))
+    max_bet = float(s.get("max_bet", 9999.0))
+    mult = float(s.get("win_multiplier", 1.91))
+
+    # --- PARLAY SLIP BUILDER ---
+    if st.session_state.current_user and st.session_state.parlay_slip:
+        with st.container():
+            st.subheader(f"🎟️ Parlay Slip ({len(st.session_state.parlay_slip)} Legs)")
+            valid_slip = []
+            for idx, leg in enumerate(st.session_state.parlay_slip):
+                g_obj = league["games"].get(leg["game_id"], {})
+                if game_has_started(g_obj):
+                    st.warning(f"Removed {leg['pick']} (game already started).")
+                    continue
+                valid_slip.append(leg)
+                sc1, sc2 = st.columns([5, 1])
+                sc1.write(f"• **{leg['matchup']}** — `{leg['pick']}`")
+                if sc2.button("Remove", key=f"rm_leg_{idx}"):
+                    st.session_state.parlay_slip.pop(idx)
+                    st.rerun()
+            st.session_state.parlay_slip = valid_slip
+
+            if len(st.session_state.parlay_slip) >= 2:
+                parlay_mult = round(mult ** len(st.session_state.parlay_slip), 2)
+                avail_p = float(league["players"][st.session_state.current_user]["points"])
+                pc1, pc2, pc3 = st.columns([2, 2, 2])
+                p_wager = pc1.number_input(
+                    "Parlay Wager",
+                    min_value=0.0,
+                    max_value=max(avail_p, 0.0),
+                    value=min(min_bet, max(avail_p, 0.0)),
+                    step=5.0,
+                    key="parlay_wager_input",
+                )
+                pc2.metric("Parlay Payout", f"{round(p_wager * parlay_mult, 2):,.2f} pts ({parlay_mult}x)")
+                with pc3:
+                    st.write("")
+                    if st.button("Lock Parlay", type="primary", key="lock_parlay_btn"):
+                        cur_a = float(league["players"][st.session_state.current_user]["points"])
+                        conflict_msg = None
+                        for l_item in st.session_state.parlay_slip:
+                            if game_has_started(league["games"].get(l_item["game_id"], {})):
+                                conflict_msg = f"{l_item['matchup']} already started."
+                                break
+                            c_err = has_opposite_bet(
+                                league, st.session_state.current_user, l_item["game_id"], l_item["pick"]
+                            )
+                            if c_err:
+                                conflict_msg = c_err
+                                break
+                        if conflict_msg:
+                            st.error(conflict_msg)
+                        elif p_wager < min_bet or p_wager > max_bet:
+                            st.error(f"Wager must be {min_bet}–{max_bet}.")
+                        elif p_wager > cur_a:
+                            st.error("Not enough points.")
+                        else:
+                            league["players"][st.session_state.current_user]["points"] = round(
+                                cur_a - p_wager, 2
+                            )
+                            summary_str = " + ".join(x["pick"] for x in st.session_state.parlay_slip)
+                            league["bets"].append(
+                                {
+                                    "id": f"par_{st.session_state.current_user}_{len(league['bets'])+1}",
+                                    "type": "parlay",
+                                    "player": st.session_state.current_user,
+                                    "game_id": "PARLAY",
+                                    "matchup": f"{len(st.session_state.parlay_slip)}-Leg Parlay",
+                                    "pick": summary_str,
+                                    "legs": [
+                                        {
+                                            "game_id": x["game_id"],
+                                            "matchup": x["matchup"],
+                                            "pick": x["pick"],
+                                            "status": "Pending",
+                                        }
+                                        for x in st.session_state.parlay_slip
+                                    ],
+                                    "wager": round(p_wager, 2),
+                                    "payout": 0.0,
+                                    "status": "Pending",
+                                    "timestamp": now_utc().isoformat(),
+                                }
+                            )
+                            st.session_state.parlay_slip = []
+                            save_league(st.session_state.league_code, league)
+                            st.rerun()
+            else:
+                st.caption("Add at least 2 picks to lock a parlay (or click Clear Slip).")
+                if st.button("Clear Slip"):
+                    st.session_state.parlay_slip = []
+                    st.rerun()
+            st.divider()
+
+    # --- ACTIVE BETS WITH CANCEL OPTION BEFORE KICKOFF ---
+    if st.session_state.current_user:
+        my_pending = [
+            b
+            for b in league.get("bets", [])
+            if b["player"] == st.session_state.current_user and b.get("status") == "Pending"
+        ]
+        if my_pending:
+            with st.expander(f"📋 My Active Picks ({len(my_pending)}) — Cancel Before Kickoff"):
+                for b in my_pending:
+                    if b.get("type") == "parlay":
+                        can_cancel = all(
+                            not game_has_started(league["games"].get(lg["game_id"], {}))
+                            for lg in b.get("legs", [])
                         )
-                        wager = st.number_input(
-                            "Wager Points",
-                            min_value=float(rules["min_bet"]),
-                            max_value=float(min(rules["max_bet"], max(rules["min_bet"], pdata["points"]))),
-                            value=float(rules["min_bet"]),
-                            step=1.0,
-                            key=f"wager_{gid}",
-                        )
-                        if st.button("Submit Straight Bet", key=f"bet_{gid}"):
-                            def place_straight(state):
-                                g_now = state["games"].get(gid)
-                                p_now = state["players"].get(selected_player)
-                                if not g_now or is_game_locked(g_now):
-                                    return False, "Kickoff has passed—this game is locked."
-                                if not p_now or float(p_now["points"]) < wager:
-                                    return False, "Insufficient points."
-                                conflict = check_straight_conflict(state["bets"], selected_player, gid, pick_choice, g_now)
-                                if conflict:
-                                    return False, conflict
-                                p_now["points"] = round(float(p_now["points"]) - wager, 2)
-                                state["bets"].append(
+                    else:
+                        can_cancel = not game_has_started(league["games"].get(b["game_id"], {}))
+
+                    ac1, ac2 = st.columns([4, 1])
+                    ac1.write(f"**{b['matchup']}**: `{b['pick']}` — Wager: **{b['wager']} pts**")
+                    if can_cancel:
+                        if ac2.button("Cancel & Refund", key=f"can_{b['id']}"):
+                            b["status"] = "CANCELLED"
+                            league["players"][st.session_state.current_user]["points"] = round(
+                                float(league["players"][st.session_state.current_user]["points"])
+                                + float(b["wager"]),
+                                2,
+                            )
+                            save_league(st.session_state.league_code, league)
+                            st.rerun()
+                    else:
+                        ac2.caption("🔒 Locked")
+
+    # --- GAME SLATE ---
+    if not games:
+        st.info("No games loaded yet.")
+    else:
+        if st.session_state.current_user:
+            covered_gids = set()
+            for b in league["bets"]:
+                if b["player"] == st.session_state.current_user and b.get("status") not in ("PENALTY", "CANCELLED"):
+                    if b.get("type") == "parlay":
+                        for lg in b.get("legs", []):
+                            covered_gids.add(lg["game_id"])
+                    else:
+                        covered_gids.add(b["game_id"])
+            missing = [g for g in games if not game_has_started(g) and g["id"] not in covered_gids]
+            if missing:
+                st.warning(
+                    f"You have {len(missing)} open game(s) without a pick. Missed games deduct {s.get('missed_game_penalty', 10.0)} pts."
+                )
+
+        for g in games:
+            gid = g["id"]
+            started = game_has_started(g)
+            badge = g.get("status", "Open")
+            if started and badge == "Open":
+                badge = "Locked"
+
+            st.markdown(
+                f"<div class='game-card'><b>{g['away_team']} @ {g['home_team']}</b> "
+                f"<span class='badge-{badge.lower()}'>{badge.upper()}</span><br>"
+                f"<small>{format_kickoff(g.get('commence_time', ''))}</small></div>",
+                unsafe_allow_html=True,
+            )
+            if badge == "Final":
+                st.write(f"Final: {g['away_team']} {g['away_score']} — {g['home_team']} {g['home_score']}")
+
+            if st.session_state.current_user:
+                mine = [
+                    b
+                    for b in league["bets"]
+                    if b["player"] == st.session_state.current_user
+                    and b.get("status") not in ("PENALTY", "CANCELLED")
+                    and (
+                        b.get("game_id") == gid
+                        or any(lg.get("game_id") == gid for lg in b.get("legs", []))
+                    )
+                ]
+                for b in mine:
+                    st.success(f"Active: **{b['pick']}** | Wager: **{b['wager']}** | {b['status']}")
+
+                if not started and not league["players"][st.session_state.current_user].get("eliminated"):
+                    a_sp = float(g.get("away_spread", 0.0))
+                    h_sp = float(g.get("home_spread", 0.0))
+                    tot = float(g.get("total_line", 45.5))
+                    opts = [
+                        f"{g['away_team']} ({a_sp:+g})",
+                        f"{g['home_team']} ({h_sp:+g})",
+                        f"OVER {tot:g}",
+                        f"UNDER {tot:g}",
+                    ]
+                    p1, p2, p3, p4 = st.columns([3, 2, 2, 2])
+                    pick = p1.selectbox("Pick", opts, key=f"pk_{gid}")
+                    avail = float(league["players"][st.session_state.current_user]["points"])
+                    wager = p2.number_input(
+                        "Wager",
+                        min_value=0.0,
+                        max_value=max(avail, 0.0),
+                        value=min(min_bet, max(avail, 0.0)),
+                        step=5.0,
+                        key=f"wg_{gid}",
+                    )
+                    with p3:
+                        st.write("")
+                        st.write("")
+                        if st.button(f"Lock ({round(wager * mult, 2)} ret)", key=f"sb_{gid}"):
+                            cur_avail = float(league["players"][st.session_state.current_user]["points"])
+                            opp_err = has_opposite_bet(
+                                league, st.session_state.current_user, gid, pick
+                            )
+                            if game_has_started(g):
+                                st.error("Game already started.")
+                            elif opp_err:
+                                st.error(opp_err)
+                            elif wager < min_bet or wager > max_bet:
+                                st.error(f"Wager must be {min_bet}–{max_bet}.")
+                            elif wager > cur_avail:
+                                st.error("Not enough points.")
+                            else:
+                                league["players"][st.session_state.current_user]["points"] = round(
+                                    cur_avail - wager, 2
+                                )
+                                league["bets"].append(
                                     {
-                                        "id": f"{selected_player}_{gid}_{int(datetime.now(timezone.utc).timestamp()*1000)}",
-                                        "player": selected_player,
+                                        "id": f"b_{gid}_{st.session_state.current_user}_{len(league['bets'])+1}",
+                                        "type": "single",
+                                        "player": st.session_state.current_user,
                                         "game_id": gid,
-                                        "is_parlay": False,
-                                        "matchup": f"{g_now['away']} @ {g_now['home']}",
-                                        "slate": g_now.get("slate", "Main"),
-                                        "selection": pick_choice,
-                                        "wager": wager,
-                                        "status": "Pending",
+                                        "matchup": f"{g['away_team']} @ {g['home_team']}",
+                                        "pick": pick,
+                                        "wager": round(wager, 2),
                                         "payout": 0.0,
+                                        "status": "Pending",
+                                        "timestamp": now_utc().isoformat(),
                                     }
                                 )
-                                return True, f"Locked in {pick_choice} for {wager:.2f} pts!"
-
-                            ok, msg = save_league_safe(code, place_straight)
-                            if ok:
-                                st.success(msg)
+                                save_league(st.session_state.league_code, league)
                                 st.rerun()
-                            else:
-                                st.error(msg)
-
-                st.subheader("Parlay Builder (2+ Legs)")
-                leg_options = {}
-                for gid, g in open_games.items():
-                    label_base = f"{g['away']} @ {g['home']}"
-                    for opt in [
-                        f"{g['away']} ({g['away_spread']:+g})",
-                        f"{g['home']} ({g['home_spread']:+g})",
-                        f"Over {g['total']}",
-                        f"Under {g['total']}",
-                    ]:
-                        leg_options[f"{label_base}: {opt}"] = (gid, opt)
-
-                selected_legs = st.multiselect("Select 2 or more legs", list(leg_options.keys()))
-                parlay_wager = st.number_input(
-                    "Parlay Wager Points",
-                    min_value=float(rules["min_bet"]),
-                    max_value=float(min(rules["max_bet"], max(rules["min_bet"], pdata["points"]))),
-                    value=float(rules["min_bet"]),
-                    step=1.0,
-                    key="parlay_wager",
-                )
-                if st.button("Submit Parlay"):
-                    leg_pairs = [leg_options[k] for k in selected_legs]
-                    gids_used = [gid for gid, _ in leg_pairs]
-
-                    def place_parlay(state):
-                        p_now = state["players"].get(selected_player)
-                        if len(leg_pairs) < 2:
-                            return False, "Select at least 2 legs."
-                        if len(set(gids_used)) != len(gids_used):
-                            return False, "Parlay legs must come from different games."
-                        if any(is_game_locked(state["games"].get(gid, {})) for gid in gids_used):
-                            return False, "One or more selected games locked at kickoff."
-                        if not p_now or float(p_now["points"]) < parlay_wager:
-                            return False, "Insufficient points."
-                        mult = round((float(state["rules"]["win_payout"]) ** len(leg_pairs)), 2)
-                        p_now["points"] = round(float(p_now["points"]) - parlay_wager, 2)
-                        state["bets"].append(
-                            {
-                                "id": f"{selected_player}_parlay_{int(datetime.now(timezone.utc).timestamp()*1000)}",
-                                "player": selected_player,
-                                "game_id": gids_used[0],
-                                "legs": [{"game_id": gid, "selection": sel} for gid, sel in leg_pairs],
-                                "is_parlay": True,
-                                "matchup": " + ".join(selected_legs),
-                                "slate": state["games"][gids_used[0]].get("slate", "Main"),
-                                "selection": f"{len(leg_pairs)}-Leg Parlay ({mult}x)",
-                                "wager": parlay_wager,
-                                "status": "Pending",
-                                "payout": 0.0,
-                            }
-                        )
-                        return True, f"Parlay locked for {parlay_wager:.2f} pts!"
-
-                    ok, msg = save_league_safe(code, place_parlay)
-                    if ok:
-                        st.success(msg)
-                        st.rerun()
-                    else:
-                        st.error(msg)
-
-            st.subheader("My Active & Graded Bets")
-            my_bets = [b for b in bets if b["player"] == selected_player]
-            if my_bets:
-                st.dataframe(pd.DataFrame(my_bets)[["slate", "matchup", "selection", "wager", "status", "payout"]], use_container_width=True)
-                cancelable = [b for b in my_bets if is_bet_cancelable(b, games)]
-                if cancelable:
-                    st.caption("Need to change a pick before kickoff? Cancel it for a 100% point refund and submit your new pick:")
-                    chosen_cancel = st.selectbox(
-                        "Select an unlocked pending bet to cancel & refund",
-                        cancelable,
-                        format_func=lambda b: f"{b['matchup']} — {b['selection']} ({b['wager']} pts)",
-                    )
-                    if st.button("Cancel & Refund Bet"):
-                        def cancel_mutator(state):
-                            target_id = chosen_cancel.get("id")
-                            idx = next(
-                                (
-                                    i for i, b in enumerate(state["bets"])
-                                    if b["player"] == selected_player
-                                    and (
-                                        (target_id and b.get("id") == target_id)
-                                        or (
-                                            not target_id
-                                            and b["matchup"] == chosen_cancel["matchup"]
-                                            and b["selection"] == chosen_cancel["selection"]
-                                            and b["status"] == "Pending"
-                                        )
-                                    )
-                                ),
-                                None,
+                    with p4:
+                        st.write("")
+                        st.write("")
+                        if st.button("+ Parlay", key=f"ap_{gid}"):
+                            opp_err = has_opposite_bet(
+                                league, st.session_state.current_user, gid, pick
                             )
-                            if idx is None:
-                                return False, "Bet already canceled or graded."
-                            bet_obj = state["bets"][idx]
-                            if not is_bet_cancelable(bet_obj, state["games"]):
-                                return False, "Too late—kickoff has already passed."
-                            removed = state["bets"].pop(idx)
-                            p_now = state["players"].get(selected_player)
-                            if p_now:
-                                p_now["points"] = round(float(p_now["points"]) + float(removed["wager"]), 2)
-                            return True, f"Canceled and refunded {removed['wager']:.2f} pts!"
-
-                        ok, msg = save_league_safe(code, cancel_mutator)
-                        if ok:
-                            st.success(msg)
-                            st.rerun()
-                        else:
-                            st.error(msg)
-            else:
-                st.caption("No bets placed yet.")
-
-# ================= TAB 2: DIVISION STANDINGS =================
-with tab_standings:
-    if not players:
-        st.info("No players registered yet.")
-    else:
-        rows = []
-        for pname, p in players.items():
-            rows.append(
-                {
-                    "Division": p["division"],
-                    "Player": pname,
-                    "Points": round(float(p["points"]), 2),
-                    "Record": f"{p.get('wins',0)}-{p.get('losses',0)}-{p.get('pushes',0)}",
-                }
-            )
-        df = pd.DataFrame(rows).sort_values(["Division", "Points"], ascending=[True, False])
-        for div_name, group in df.groupby("Division"):
-            st.subheader(div_name)
-            st.dataframe(group.drop(columns=["Division"]).reset_index(drop=True), use_container_width=True)
-
-        if rules.get("show_championship_picks", False) and bets:
-            st.subheader("Championship Round Public Picks")
-            locked_public_bets = [
-                b for b in bets
-                if b.get("is_parlay") or is_game_locked(games.get(b.get("game_id", ""), {}))
-            ]
-            if locked_public_bets:
-                st.dataframe(pd.DataFrame(locked_public_bets)[["player", "slate", "matchup", "selection", "wager", "status"]], use_container_width=True)
-            else:
-                st.caption("Picks appear once games kick off.")
-
-# ================= TAB 3: ADMIN =================
-with tab_admin:
-    if not st.session_state["admin_unlocked"]:
-        pin_try = st.text_input("Enter League Admin PIN", type="password")
-        if st.button("Unlock Admin"):
-            if pin_try == rules.get("admin_pin", DEFAULT_ADMIN_PIN):
-                st.session_state["admin_unlocked"] = True
-                st.rerun()
-            else:
-                st.error("Wrong Admin PIN.")
-    else:
-        st.success(f"Admin Unlocked for {code}")
-
-        if bets or players:
-            backup_df = pd.DataFrame(bets) if bets else pd.DataFrame([{"player": k, **v} for k, v in players.items()])
-            st.download_button(
-                "⬇️ Download Full Bet & Score Backup (CSV)",
-                data=backup_df.to_csv(index=False),
-                file_name=f"{code}_backup.csv",
-                mime="text/csv",
-            )
-
-        st.subheader("1. Custom League Rules & Sport")
-        r1, r2, r3 = st.columns(3)
-        with r1:
-            sport_sel = st.selectbox("Sport", list(SPORT_KEYS.keys()), index=list(SPORT_KEYS.keys()).index(rules["sport"]))
-            start_pts = st.number_input("Starting Points", value=float(rules["starting_points"]))
-            win_mult = st.number_input("Win Payout Multiplier", value=float(rules["win_payout"]))
-        with r2:
-            min_b = st.number_input("Min Bet", value=float(rules["min_bet"]))
-            max_b = st.number_input("Max Bet", value=float(rules["max_bet"]))
-            penalty = st.number_input("Penalty / Missed Game", value=float(rules["missed_penalty"]))
-        with r3:
-            num_divs = st.number_input("Divisions", min_value=1, max_value=6, value=int(rules["num_divisions"]))
-            top_n = st.number_input("Playoff Top N / Div", min_value=1, max_value=10, value=int(rules["playoff_top_n"]))
-            reset_pts = st.number_input("Playoff Reset Points", value=float(rules["playoff_reset_pts"]))
-
-        show_champ = st.checkbox("Show Public Picks (Championship / Final Rounds)", value=bool(rules.get("show_championship_picks", False)))
-
-        if st.button("Save League Rules"):
-            rules.update(
-                {
-                    "sport": sport_sel,
-                    "starting_points": start_pts,
-                    "win_payout": win_mult,
-                    "min_bet": min_b,
-                    "max_bet": max_b,
-                    "missed_penalty": penalty,
-                    "num_divisions": int(num_divs),
-                    "playoff_top_n": int(top_n),
-                    "playoff_reset_pts": reset_pts,
-                    "show_championship_picks": show_champ,
-                }
-            )
-            save_league_direct(code, league)
-            st.success("Rules saved!")
-
-        st.divider()
-        st.subheader("2. Roster Controls, Divisions & PIN Resets")
-        div_choices = [f"Division {i}" for i in range(1, int(rules["num_divisions"]) + 1)]
-        with st.expander("➕ Add Player Manually"):
-            add_name = st.text_input("New Player Name").strip()
-            add_div = st.selectbox("Initial Division", div_choices, key="add_div")
-            add_pin = st.text_input("Initial 4-Digit PIN", value="1234", max_chars=4, key="add_pin").strip()
-            if st.button("Add Player"):
-                if not add_name or len(add_pin) != 4 or not add_pin.isdigit():
-                    st.error("Enter a name and a 4-digit PIN.")
-                elif add_name in players:
-                    st.warning("Player already exists.")
-                else:
-                    players[add_name] = {
-                        "division": add_div,
-                        "points": float(rules["starting_points"]),
-                        "wins": 0,
-                        "losses": 0,
-                        "pushes": 0,
-                        "pin": add_pin,
-                    }
-                    save_league_direct(code, league)
-                    st.success(f"Added {add_name}.")
-                    st.rerun()
-
-        if players:
-            edit_p = st.selectbox("Select Player", sorted(players.keys()))
-            ep1, ep2, ep3 = st.columns(3)
-            with ep1:
-                cur_div = players[edit_p].get("division", div_choices[0])
-                d_idx = div_choices.index(cur_div) if cur_div in div_choices else 0
-                new_div = st.selectbox("Division", div_choices, index=d_idx)
-            with ep2:
-                new_pts = st.number_input("Points", value=float(players[edit_p]["points"]))
-            with ep3:
-                new_pin = st.text_input("Player 4-Digit PIN", value=str(players[edit_p].get("pin", "")), max_chars=4)
-            u_col, rm_col = st.columns(2)
-            with u_col:
-                if st.button("Update Player & PIN"):
-                    players[edit_p]["division"] = new_div
-                    players[edit_p]["points"] = float(new_pts)
-                    if len(new_pin) == 4 and new_pin.isdigit():
-                        players[edit_p]["pin"] = new_pin
-                    save_league_direct(code, league)
-                    st.success(f"Updated {edit_p}!")
-            with rm_col:
-                if st.button("🗑️ Remove Player & Refund Pending"):
-                    refund = sum(float(b["wager"]) for b in bets if b["player"] == edit_p and b["status"] == "Pending")
-                    league["bets"] = [b for b in bets if b["player"] != edit_p]
-                    del players[edit_p]
-                    save_league_direct(code, league)
-                    st.warning(f"Removed {edit_p} (refunded {refund:.2f} pending pts).")
-                    st.rerun()
-
-        st.divider()
-        st.subheader("3. Pull Live Odds (Day Before Games)")
-        o1, o2, o3 = st.columns(3)
-        with o1:
-            api_key_in = st.text_input("Odds API Key (blank = uses Streamlit Secret)", type="password")
-        with o2:
-            book_in = st.selectbox("Sportsbook", ["draftkings", "fanduel", "betmgm"])
-        with o3:
-            slate_in = st.text_input("Slate Name", value="Week 16")
-
-        if st.button("Pull Upcoming Games & Lines"):
-            key = api_key_in.strip() or st.secrets.get("ODDS_API_KEY", "")
-            sport_key = SPORT_KEYS[rules["sport"]]
-            url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/?apiKey={key}&regions=us&markets=spreads,totals&oddsFormat=american&bookmakers={book_in}"
-            resp = requests.get(url, timeout=15)
-            if resp.status_code != 200:
-                st.error(f"Odds API Error ({resp.status_code}): {resp.text}")
-            else:
-                added = 0
-                s_name = slate_in.strip() or "Main"
-                slate_reqs.setdefault(s_name, 1)
-                for ev in resp.json():
-                    gid = ev["id"]
-                    if gid in games:
-                        continue
-                    bms = ev.get("bookmakers", [])
-                    if not bms:
-                        continue
-                    away_team, home_team = ev["away_team"], ev["home_team"]
-                    away_sp, home_sp, tot = 0.0, 0.0, 45.0
-                    for m in bms[0].get("markets", []):
-                        if m["key"] == "spreads":
-                            for out in m["outcomes"]:
-                                if out["name"] == away_team:
-                                    away_sp = float(out["point"])
-                                elif out["name"] == home_team:
-                                    home_sp = float(out["point"])
-                        elif m["key"] == "totals":
-                            for out in m["outcomes"]:
-                                if out["name"] == "Over":
-                                    tot = float(out["point"])
-                    games[gid] = {
-                        "away": away_team,
-                        "home": home_team,
-                        "commence_time": ev.get("commence_time"),
-                        "away_spread": away_sp,
-                        "home_spread": home_sp,
-                        "total": tot,
-                        "slate": s_name,
-                        "final": False,
-                        "away_score": 0,
-                        "home_score": 0,
-                    }
-                    added += 1
-                save_league_direct(code, league)
-                st.success(f"Pulled {added} new games into '{s_name}'!")
-
-        st.divider()
-        st.subheader("4. Grade Final Scores, Slate Penalties, Reset & Playoffs")
-        if st.button("🔄 Auto-Pull Completed Scores (1 API Credit)"):
-            key = st.secrets.get("ODDS_API_KEY", "")
-            sport_key = SPORT_KEYS[rules["sport"]]
-            url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/scores/?apiKey={key}&daysFrom=3"
-            resp = requests.get(url, timeout=15)
-            if resp.status_code != 200:
-                st.error(f"Scores API Error ({resp.status_code}): {resp.text}")
-            else:
-                synced = 0
-                for ev in resp.json():
-                    gid = ev.get("id")
-                    if gid not in games or not ev.get("completed") or not ev.get("scores"):
-                        continue
-                    g = games[gid]
-                    score_map = {s["name"]: int(s["score"]) for s in ev["scores"]}
-                    if g["away"] in score_map and g["home"] in score_map:
-                        g["away_score"] = score_map[g["away"]]
-                        g["home_score"] = score_map[g["home"]]
-                        synced += 1
-                save_league_direct(code, league)
-                st.success(f"Synced {synced} completed game scores. Review and tap Mark Final below.")
-                st.rerun()
-
-        for gid, g in games.items():
-            gc1, gc2, gc3, gc4 = st.columns([3, 1, 1, 1])
-            with gc1:
-                st.write(f"**{g['away']} @ {g['home']}** ({g.get('slate','')}) {'✅' if g.get('final') else ''}")
-            with gc2:
-                a_sc = st.number_input("Away", value=int(g.get("away_score", 0)), key=f"as_{gid}")
-            with gc3:
-                h_sc = st.number_input("Home", value=int(g.get("home_score", 0)), key=f"hs_{gid}")
-            with gc4:
-                if st.button("Mark Final", key=f"fin_{gid}"):
-                    for b in bets:
-                        if not b.get("is_parlay") and b["game_id"] == gid:
-                            reverse_bet_payout(b, players)
-
-                    g["away_score"] = int(a_sc)
-                    g["home_score"] = int(h_sc)
-                    g["final"] = True
-
-                    for b in bets:
-                        if b.get("is_parlay"):
-                            if any(lg.get("game_id") == gid for lg in b.get("legs", [])):
-                                grade_parlay_if_ready(b, games, players, float(rules["win_payout"]))
-                            continue
-
-                        if b["game_id"] == gid:
-                            sel = b["selection"]
-                            w = float(b["wager"])
-                            won = None
-                            if sel.startswith(g["away"]):
-                                diff = (a_sc + g["away_spread"]) - h_sc
-                                won = True if diff > 0 else (None if diff == 0 else False)
-                            elif sel.startswith(g["home"]):
-                                diff = (h_sc + g["home_spread"]) - a_sc
-                                won = True if diff > 0 else (None if diff == 0 else False)
-                            elif sel.startswith("Over"):
-                                tot_sc = a_sc + h_sc
-                                won = True if tot_sc > g["total"] else (None if tot_sc == g["total"] else False)
-                            elif sel.startswith("Under"):
-                                tot_sc = a_sc + h_sc
-                                won = True if tot_sc < g["total"] else (None if tot_sc == g["total"] else False)
-
-                            p_obj = players.get(b["player"])
-                            if won is True:
-                                pay = round(w * float(rules["win_payout"]), 2)
-                                b["status"], b["payout"] = "Won", pay
-                                if p_obj:
-                                    p_obj["points"] = round(float(p_obj["points"]) + pay, 2)
-                                    p_obj["wins"] = p_obj.get("wins", 0) + 1
-                            elif won is None:
-                                b["status"], b["payout"] = "Push", w
-                                if p_obj:
-                                    p_obj["points"] = round(float(p_obj["points"]) + w, 2)
-                                    p_obj["pushes"] = p_obj.get("pushes", 0) + 1
+                            # Also check against legs already in the parlay slip
+                            new_side = classify_pick_side(g, pick)
+                            opp_map = {"AWAY": "HOME", "HOME": "AWAY", "OVER": "UNDER", "UNDER": "OVER"}
+                            slip_conflict = any(
+                                x["game_id"] == gid
+                                and (
+                                    x["pick"] == pick
+                                    or classify_pick_side(g, x["pick"]) == opp_map.get(new_side)
+                                )
+                                for x in st.session_state.parlay_slip
+                            )
+                            if opp_err:
+                                st.error(opp_err)
+                            elif slip_conflict:
+                                st.error("Duplicate or opposite-side pick already in your parlay slip.")
                             else:
-                                b["status"], b["payout"] = "Lost", 0.0
-                                if p_obj:
-                                    p_obj["losses"] = p_obj.get("losses", 0) + 1
+                                st.session_state.parlay_slip.append(
+                                    {
+                                        "game_id": gid,
+                                        "matchup": f"{g['away_team']} @ {g['home_team']}",
+                                        "pick": pick,
+                                    }
+                                )
+                                st.rerun()
 
-                    save_league_direct(code, league)
-                    st.success(f"Graded {g['away']} {a_sc} - {g['home']} {h_sc}!")
-                    st.rerun()
+# ==============================================================================
+# TAB 2: STANDINGS
+# ==============================================================================
+with tabs[1]:
+    df = get_standings_df(league)
+    if df.empty:
+        st.info("No players yet.")
+    elif not is_tournament_mode(s) and s.get("use_divisions", True):
+        st.subheader("Overall Standings")
+        st.dataframe(df, use_container_width=True)
+        st.subheader("By Division")
+        divs = sorted(df["Division"].unique())
+        cols = st.columns(len(divs))
+        for i, d in enumerate(divs):
+            with cols[i]:
+                st.markdown(f"**{d}**")
+                st.dataframe(df[df["Division"] == d].drop(columns=["Division"]), use_container_width=True)
+    else:
+        st.subheader("Tournament / Playoff Pool Leaderboard")
+        st.dataframe(df.drop(columns=["Division"]), use_container_width=True)
 
-        slates = sorted({g.get("slate", "Main") for g in games.values()} | set(slate_reqs.keys()))
-        if slates:
-            sa1, sa2 = st.columns([2, 1])
-            with sa1:
-                audit_slate = st.selectbox("Select Slate to Audit Penalties", slates)
-            with sa2:
-                req_picks = st.number_input(
-                    "Required Picks on Slate",
-                    min_value=0,
-                    max_value=20,
-                    value=int(slate_reqs.get(audit_slate, 1)),
+# ==============================================================================
+# TAB 3: PUBLIC PICKS (ALWAYS HIDDEN BEFORE KICKOFF, VISIBLE ONCE STARTED)
+# ==============================================================================
+with tabs[2]:
+    st.caption("Picks stay hidden until kickoff—once a game starts, all picks for that game reveal automatically.")
+    rows = []
+    for b in league.get("bets", []):
+        if b.get("status") == "CANCELLED":
+            continue
+        is_mine = b["player"] == st.session_state.current_user
+        if b.get("type") == "parlay":
+            all_started = all(
+                game_has_started(league["games"].get(lg["game_id"], {}))
+                for lg in b.get("legs", [])
+            )
+            can_see = is_mine or all_started
+        else:
+            g = league["games"].get(b["game_id"], {})
+            can_see = is_mine or game_has_started(g)
+
+        rows.append(
+            {
+                "Player": b["player"],
+                "Matchup": b.get("matchup", b["game_id"]),
+                "Pick": b["pick"] if can_see else "🔒 Hidden until kickoff",
+                "Wager": b["wager"] if can_see else "🔒",
+                "Status": b["status"],
+                "Payout": b.get("payout", 0.0),
+            }
+        )
+    if rows:
+        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+    else:
+        st.info("No picks yet.")
+
+# ==============================================================================
+# TAB 4: ADMIN
+# ==============================================================================
+if st.session_state.is_admin:
+    with tabs[-1]:
+        st.success(f"Admin Unlocked — {st.session_state.league_code}")
+
+        backup_csv = pd.DataFrame(league.get("bets", [])).to_csv(index=False).encode("utf-8")
+        st.download_button("⬇️ Backup CSV", backup_csv, f"{st.session_state.league_code}.csv", "text/csv")
+
+        st.subheader("1. League Mode, Divisions & Playoff Pool Rules")
+        modes = [
+            "Football (Regular Season -> Merged Playoffs)",
+            "NBA Playoffs",
+            "MLB Playoffs",
+            "March Madness",
+        ]
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            lname = st.text_input("League Name", value=league.get("league_name", "The Big Leagues"))
+            sport = st.selectbox(
+                "Sport", list(SPORT_KEYS.keys()), index=list(SPORT_KEYS.keys()).index(s.get("sport", "NFL"))
+            )
+            mode = st.selectbox("Format", modes, index=modes.index(s.get("mode", modes[0])))
+            start_pts = st.number_input("Starting Points", value=float(s.get("starting_points", 200.0)), step=10.0)
+        with c2:
+            min_b = st.number_input("Min Bet", value=float(s.get("min_bet", 5.0)), step=1.0)
+            max_b = st.number_input("Max Bet", value=float(s.get("max_bet", 9999.0)), step=50.0)
+            mult_v = st.number_input("Win Payout Multiplier", value=float(s.get("win_multiplier", 1.91)), step=0.01)
+            pen_v = st.number_input("Penalty / Missed Game", value=float(s.get("missed_game_penalty", 10.0)), step=1.0)
+        with c3:
+            is_tourney = mode in TOURNAMENT_ONLY_MODES
+            use_divs = st.checkbox(
+                "Use Divisions (Football Regular Season)",
+                value=False if is_tourney else bool(s.get("use_divisions", True)),
+                disabled=is_tourney,
+            )
+            num_divs = st.number_input(
+                "Number of Divisions",
+                min_value=1,
+                max_value=8,
+                value=int(s.get("num_divisions", 3)),
+                disabled=is_tourney or not use_divs,
+            )
+            q_modes = ["Top N per Division", "Top N Overall"] if use_divs else ["Top N Overall"]
+            q_mode = st.selectbox(
+                "Playoff Qualification",
+                q_modes,
+                index=q_modes.index(s.get("qualification_mode", "Top N Overall")) if s.get("qualification_mode") in q_modes else 0,
+                disabled=is_tourney,
+            )
+            qual_n = st.number_input(
+                "Top N Make Playoffs",
+                min_value=1,
+                max_value=64,
+                value=int(s.get("playoff_qualifiers_count", 3)),
+                disabled=is_tourney,
+            )
+            reset_flag = st.checkbox(
+                "Reset Points for Playoffs", value=bool(s.get("reset_playoff_points", True)), disabled=is_tourney
+            )
+            reset_pts = st.number_input(
+                "Playoff Reset Points",
+                value=float(s.get("playoff_reset_points", 300.0)),
+                step=25.0,
+                disabled=is_tourney or not reset_flag,
+            )
+
+        a1, a2 = st.columns(2)
+        with a1:
+            if st.button("Save Rules", type="primary"):
+                league["league_name"] = lname
+                league["settings"].update(
+                    {
+                        "sport": sport,
+                        "mode": mode,
+                        "starting_points": start_pts,
+                        "min_bet": min_b,
+                        "max_bet": max_b,
+                        "win_multiplier": mult_v,
+                        "missed_game_penalty": pen_v,
+                        "use_divisions": False if mode in TOURNAMENT_ONLY_MODES else use_divs,
+                        "num_divisions": int(num_divs),
+                        "qualification_mode": q_mode,
+                        "playoff_qualifiers_count": int(qual_n),
+                        "reset_playoff_points": reset_flag,
+                        "playoff_reset_points": reset_pts,
+                        "phase": "Tournament (All-In)" if mode in TOURNAMENT_ONLY_MODES else s.get("phase", "Regular Season"),
+                    }
                 )
-            if audit_slate in penalized_slates:
-                st.caption(f"'{audit_slate}' already penalized.")
-            elif st.button("Deduct Missed-Game Penalties"):
-                slate_reqs[audit_slate] = int(req_picks)
-                per_miss = float(rules["missed_penalty"])
-                summary = []
-                for pname, p in players.items():
-                    placed = sum(1 for b in bets if b["player"] == pname and b.get("slate", "Main") == audit_slate)
-                    shortfall = max(0, int(req_picks) - placed)
-                    if shortfall > 0:
-                        dock = round(shortfall * per_miss, 2)
-                        p["points"] = round(float(p["points"]) - dock, 2)
-                        summary.append(f"{pname}: -{dock:.2f}")
-                penalized_slates.append(audit_slate)
-                save_league_direct(code, league)
-                st.success("Applied penalties: " + (", ".join(summary) if summary else "none needed."))
+                save_league(st.session_state.league_code, league)
+                st.success("Saved.")
+                st.rerun()
+        with a2:
+            if st.button("Start Playoffs (Merge Pool & Reset Points)", disabled=mode in TOURNAMENT_ONLY_MODES):
+                league = merge_into_playoff_pool(league)
+                save_league(st.session_state.league_code, league)
+                st.success("Qualifiers merged into one Playoff Pool and points reset.")
                 st.rerun()
 
-        pr_col, rs_col = st.columns(2)
-        with pr_col:
-            if st.button("🏆 Trigger Playoff Reset"):
-                survivors = {}
-                by_div = {}
-                for pname, p in players.items():
-                    by_div.setdefault(p["division"], []).append((pname, p))
-                for div_name, plist in by_div.items():
-                    plist.sort(key=lambda x: x[1]["points"], reverse=True)
-                    for pname, p in plist[: int(rules["playoff_top_n"])]:
-                        p["points"] = float(rules["playoff_reset_pts"])
-                        survivors[pname] = p
-                league["players"] = survivors
-                save_league_direct(code, league)
-                st.success("Playoff reset complete!")
+        st.divider()
+        st.subheader("2. Roster, Divisions & PIN Resets")
+        p_names = sorted(list(league["players"].keys()))
+        if p_names:
+            sel = st.selectbox("Player", p_names)
+            po = league["players"][sel]
+            div_opts = [f"Division {i}" for i in range(1, int(s.get("num_divisions", 3)) + 1)] + ["Playoff Pool", "Open Pool"]
+            cur_d = po.get("division", "Division 1")
+            if cur_d not in div_opts:
+                div_opts.append(cur_d)
+            r1, r2, r3, r4 = st.columns(4)
+            nd = r1.selectbox("Division", div_opts, index=div_opts.index(cur_d))
+            np = r2.number_input("Points", value=float(po.get("points", 200.0)), step=5.0)
+            npin = r3.text_input("4-Digit PIN", value=po.get("pin", "1111"), max_chars=4)
+            nelim = r4.checkbox("Eliminated", value=bool(po.get("eliminated", False)))
+            if st.button("Update Player"):
+                po.update({"division": nd, "points": round(float(np), 2), "pin": npin, "eliminated": nelim})
+                save_league(st.session_state.league_code, league)
+                st.success("Updated.")
                 st.rerun()
-        with rs_col:
-            wipe_roster = st.checkbox("Also clear all players & PINs")
-            if st.button("🔄 Full Season Reset"):
-                fresh = default_league_state(code, rules["sport"])
-                fresh["rules"] = dict(rules)
-                if not wipe_roster:
-                    for pname, p in players.items():
-                        fresh["players"][pname] = {
-                            "division": p["division"],
-                            "points": float(rules["starting_points"]),
-                            "wins": 0,
-                            "losses": 0,
-                            "pushes": 0,
-                            "pin": p.get("pin", ""),
+
+        st.divider()
+        st.subheader("3. Odds, Manual Games & Grading")
+        oc1, oc2 = st.columns(2)
+        with oc1:
+            if st.button("📡 Fetch Live Odds"):
+                try:
+                    fetched = fetch_odds_games(sport)
+                    added = 0
+                    for g in fetched:
+                        if g["id"] not in league["games"]:
+                            league["games"][g["id"]] = g
+                            added += 1
+                    save_league(st.session_state.league_code, league)
+                    st.success(f"Added {added} game(s).")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+        with oc2:
+            with st.expander("✍️ Add Manual Game"):
+                ma = st.text_input("Away Team", placeholder="Dallas Cowboys")
+                mh = st.text_input("Home Team", placeholder="Philadelphia Eagles")
+                m1, m2, m3 = st.columns(3)
+                mas = m1.number_input("Away Spread", value=3.5, step=0.5)
+                mhs = m2.number_input("Home Spread", value=-3.5, step=0.5)
+                mtot = m3.number_input("Total", value=47.5, step=0.5)
+                mkick = st.text_input("Kickoff (UTC ISO)", value=now_utc().replace(microsecond=0).isoformat())
+                if st.button("Add Game"):
+                    if ma.strip() and mh.strip():
+                        mgid = f"man_{len(league['games'])+1}_{int(now_utc().timestamp())}"
+                        league["games"][mgid] = {
+                            "id": mgid,
+                            "away_team": ma.strip(),
+                            "home_team": mh.strip(),
+                            "commence_time": mkick.strip(),
+                            "away_spread": float(mas),
+                            "home_spread": float(mhs),
+                            "total_line": float(mtot),
+                            "status": "Open",
+                            "away_score": None,
+                            "home_score": None,
                         }
-                save_league_direct(code, fresh)
-                st.success("League reset complete!")
-                st.rerun()
+                        save_league(st.session_state.league_code, league)
+                        st.rerun()
+
+        for gid, g in sorted(league.get("games", {}).items(), key=lambda x: x[1].get("commence_time", "")):
+            with st.expander(f"{g['away_team']} @ {g['home_team']} [{g.get('status', 'Open')}]"):
+                g1, g2, g3, g4 = st.columns([2, 2, 2, 2])
+                asc = g1.number_input("Away", min_value=0, value=int(g.get("away_score") or 0), key=f"a_{gid}")
+                hsc = g2.number_input("Home", min_value=0, value=int(g.get("home_score") or 0), key=f"h_{gid}")
+                with g3:
+                    st.write("")
+                    st.write("")
+                    if st.button("Grade & Apply Penalties", key=f"gr_{gid}"):
+                        g["away_score"] = int(asc)
+                        g["home_score"] = int(hsc)
+                        league = grade_game(league, gid)
+                        save_league(st.session_state.league_code, league)
+                        st.success("Graded.")
+                        st.rerun()
+                with g4:
+                    st.write("")
+                    st.write("")
+                    if st.button("🗑️ Delete", key=f"dg_{gid}"):
+                        del league["games"][gid]
+                        save_league(st.session_state.league_code, league)
+                        st.rerun()
